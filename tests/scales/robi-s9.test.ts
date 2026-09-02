@@ -88,4 +88,49 @@ describe('RobiS9Adapter', () => {
       expect(adapter.parseCharNotification(uuid16(0xffb2), a2)).toBeNull();
     });
   });
+
+  describe('impedance in the A3 result frame', () => {
+    // Layout: [seq][len][00][a3][flag][weight u24 BE g][impedance u24 BE][trailer]
+    // 01 2d c2 = 77250 g; 00 02 01 = 513 ohm.
+    function a3(weightHex: string, impedanceHex: string): Buffer {
+      return Buffer.from(`030800a300${weightHex}${impedanceHex}0000000000000000`, 'hex');
+    }
+
+    it('reads impedance from the three bytes after the weight', () => {
+      const reading = makeAdapter().parseCharNotification(uuid16(0xffb3), a3('012dc2', '000201'));
+      expect(reading).not.toBeNull();
+      expect(reading!.weight).toBeCloseTo(77.25, 2);
+      expect(reading!.impedance).toBe(513);
+    });
+
+    it('treats an all-zero impedance field as "not measured", not as 0 ohm', () => {
+      // The scale weighs fine with no bioimpedance circuit (socks, or feet not
+      // spanning both electrode pairs) and zeroes the field. 0 selects the BIA
+      // fallback; surfacing it as a reading would divide by zero downstream.
+      const reading = makeAdapter().parseCharNotification(uuid16(0xffb3), a3('012dc2', '000000'));
+      expect(reading!.weight).toBeCloseTo(77.25, 2);
+      expect(reading!.impedance).toBe(0);
+    });
+
+    it('rejects an out-of-band value rather than feeding it to the BIA model', () => {
+      // 0x00ffff = 65535 ohm — a mis-framed notification, not a body.
+      const reading = makeAdapter().parseCharNotification(uuid16(0xffb3), a3('012dc2', '00ffff'));
+      expect(reading!.weight).toBeCloseTo(77.25, 2);
+      expect(reading!.impedance).toBe(0);
+    });
+
+    it('accepts the ends of the plausible range and nothing past them', () => {
+      const at = (hex: string) =>
+        makeAdapter().parseCharNotification(uuid16(0xffb3), a3('012dc2', hex))!.impedance;
+      expect(at('000096')).toBe(150); // lower bound, accepted
+      expect(at('000095')).toBe(0); // one below, rejected
+      expect(at('0004b0')).toBe(1200); // upper bound, accepted
+      expect(at('0004b1')).toBe(0); // one above, rejected
+    });
+
+    it('does not read past the end of a truncated frame', () => {
+      const short = Buffer.from('030800a300012dc200', 'hex');
+      expect(() => makeAdapter().parseCharNotification(uuid16(0xffb3), short)).not.toThrow();
+    });
+  });
 });

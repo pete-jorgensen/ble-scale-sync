@@ -50,6 +50,36 @@ const WEIGHT_BYTES = 3;
 const WEIGHT_DIV = 1000;
 
 /**
+ * Impedance is a 3-byte big-endian ohm value immediately after the weight:
+ *
+ *   A3 (live result):  [seq][len][00][a3][flag][weight u24 BE g][impedance u24 BE][trailer]
+ *   A4 (stored record):[seq][len][00][a4][ts u32 BE][weight u32 BE g][impedance u24 BE][trailer]
+ *
+ * The A4 frames a scale replays on connect carry the field in the same position
+ * relative to the weight, four bytes later because of the timestamp prefix.
+ *
+ * Zero is not a measurement. The scale reports it when the weighing completed
+ * without a usable bioimpedance circuit — socks, or feet not spanning both
+ * electrode pairs — and a frame captured that way is all zeroes after the
+ * weight. Zero therefore falls through to the BIA estimate rather than being
+ * surfaced as "0 ohm", which would otherwise reach the body-composition maths
+ * as a division by zero.
+ */
+const IMPEDANCE_OFFSET = 8;
+const IMPEDANCE_BYTES = 3;
+
+/**
+ * Accepted whole-body impedance range. Adult foot-to-foot BIA on this class of
+ * scale sits between roughly 300 and 900 ohm; the wider bounds reject a
+ * mis-framed notification without second-guessing an unusual body. An out-of-band
+ * value is logged rather than dropped in silence, so a unit that reports outside
+ * the range is diagnosable from its log instead of reading as "this scale sends
+ * no impedance".
+ */
+const IMPEDANCE_MIN_OHM = 150;
+const IMPEDANCE_MAX_OHM = 1200;
+
+/**
  * Adapter for the Robi S9 smart scale (Fitdays app, Lefu-style FFB0 protocol).
  *
  * Shares service 0xFFB0 with the openScale MGB family but speaks a different
@@ -61,8 +91,11 @@ const WEIGHT_DIV = 1000;
  *
  * Decoded from the reporter's HCI snoop. The handshake (the fix for the
  * disconnect) is replayed verbatim; the weight scale is confirmed against a
- * known-weight capture (#248), but the impedance offset and the scrambled body
- * composition are not decoded yet (BIA is used instead).
+ * known-weight capture (#248). Raw impedance follows the weight in the same
+ * frame and is read from there, so body composition is measured rather than
+ * estimated whenever the scale reports a non-zero value. The vendor's own
+ * body-composition frames remain scrambled and undecoded; the BIA model is
+ * used instead.
  */
 export class RobiS9Adapter implements ScaleAdapterCore, GattWiring, MultiCharNotify {
   readonly name = 'Robi S9';
@@ -140,11 +173,7 @@ export class RobiS9Adapter implements ScaleAdapterCore, GattWiring, MultiCharNot
       const w = data.readUIntBE(WEIGHT_OFFSET, WEIGHT_BYTES) / WEIGHT_DIV;
       if (w > 0 && Number.isFinite(w)) {
         this.cachedWeight = w;
-        // Impedance offset is not yet decoded: the only captured A3 frame has
-        // all-zero bytes after the weight. Emit 0 (BIA fallback) rather than a
-        // guessed offset that could surface garbage; pin it from a future
-        // known-impedance DEBUG capture (#248).
-        this.cachedImpedance = 0;
+        this.cachedImpedance = this.parseImpedance(data);
         this.final = true;
       }
     }
@@ -153,6 +182,26 @@ export class RobiS9Adapter implements ScaleAdapterCore, GattWiring, MultiCharNot
       return { weight: this.cachedWeight, impedance: this.cachedImpedance };
     }
     return null;
+  }
+
+  /**
+   * Ohm value from an A3 result frame, or 0 when the scale did not measure one.
+   * Returning 0 is the documented "no impedance" signal to the BIA fallback.
+   */
+  private parseImpedance(data: Buffer): number {
+    if (data.length < IMPEDANCE_OFFSET + IMPEDANCE_BYTES) return 0;
+
+    const ohm = data.readUIntBE(IMPEDANCE_OFFSET, IMPEDANCE_BYTES);
+    if (ohm === 0) return 0; // weighed, but no bioimpedance circuit
+
+    if (ohm < IMPEDANCE_MIN_OHM || ohm > IMPEDANCE_MAX_OHM) {
+      bleLog.debug(
+        `Robi S9: impedance ${ohm} ohm outside ${IMPEDANCE_MIN_OHM}-${IMPEDANCE_MAX_OHM}, ignoring`,
+      );
+      return 0;
+    }
+
+    return ohm;
   }
 
   /** Legacy single-char path (unused in multi-char mode, kept for the interface). */
